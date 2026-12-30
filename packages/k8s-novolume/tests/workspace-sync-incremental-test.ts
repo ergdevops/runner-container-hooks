@@ -52,7 +52,7 @@ function listPodWorkspace(workspace: string): string {
     }
   }
   walk('')
-  return `${lines.join('\n')}\n`
+  return `${lines.join('\n')}\nend of workspace listing\n`
 }
 
 function age(target: string): void {
@@ -76,6 +76,7 @@ describe('incremental workspace synchronization', () => {
   let args: RunScriptStepArgs
   const originalEnv = { ...process.env }
   const state = { jobPod: 'job-pod' }
+  let uploadLimit: number | undefined
 
   const workspaceCopies = (): unknown[][] =>
     jest
@@ -84,6 +85,7 @@ describe('incremental workspace synchronization', () => {
 
   beforeEach(() => {
     jest.resetAllMocks()
+    uploadLimit = undefined
     root = fs.mkdtempSync(path.join(os.tmpdir(), 'novolume-incremental-'))
     runnerRoot = path.join(root, 'runner')
     podRoot = path.join(root, 'pod')
@@ -121,13 +123,19 @@ describe('incremental workspace synchronization', () => {
     jest
       .mocked(execPodStep)
       .mockImplementation(async (command, _, __, stdin) => {
-        const match = /^cat > \/__w\/(.+)$/.exec(command[2] ?? '')
+        const match = /^cat > \/__w\/(\S+) && .* -eq (\d+) \]$/.exec(
+          command[2] ?? ''
+        )
         if (match && stdin) {
           const chunks: Buffer[] = []
           for await (const chunk of stdin) {
             chunks.push(Buffer.from(chunk))
           }
-          fs.writeFileSync(path.join(podRoot, match[1]), Buffer.concat(chunks))
+          const data = Buffer.concat(chunks).subarray(0, uploadLimit)
+          fs.writeFileSync(path.join(podRoot, match[1]), data)
+          if (data.length !== Number(match[2])) {
+            throw new Error('command terminated with exit code 1')
+          }
         }
         return 0
       })
@@ -244,6 +252,28 @@ describe('incremental workspace synchronization', () => {
     ).toBe('inner')
   })
 
+  it('applies directory permissions as a full copy would', async () => {
+    await runScriptStep(args, state)
+    const umask = process.umask()
+    fs.chmodSync(path.join(podWorkspace, 'repo', 'src'), 0o750)
+    fs.mkdirSync(path.join(podWorkspace, 'repo', 'private'))
+    fs.writeFileSync(path.join(podWorkspace, 'repo', 'private', 'key'), 'k')
+    fs.chmodSync(path.join(podWorkspace, 'repo', 'private'), 0o700)
+
+    await runScriptStep(args, state)
+
+    const mode = (dir: string): number =>
+      fs.statSync(path.join(runnerWorkspace, 'repo', dir)).mode & 0o777
+    expect(mode('src')).toBe(0o750 & ~umask)
+    expect(mode('private')).toBe(0o700 & ~umask)
+    expect(
+      fs.readFileSync(
+        path.join(runnerWorkspace, 'repo', 'private', 'key'),
+        'utf8'
+      )
+    ).toBe('k')
+  })
+
   it('does not write through a runner-side symlink in a changed path', async () => {
     await runScriptStep(args, state)
     const outside = path.join(root, 'outside')
@@ -282,7 +312,10 @@ describe('incremental workspace synchronization', () => {
   it('falls back to a full copy when listing the pod workspace fails', async () => {
     await runScriptStep(args, state)
     fs.writeFileSync(path.join(podWorkspace, 'repo', 'src', 'a.txt'), 'A2')
-    jest.mocked(execPodOutput).mockRejectedValueOnce(new Error('no stat'))
+    jest
+      .mocked(execPodOutput)
+      .mockRejectedValueOnce(new Error('no stat'))
+      .mockRejectedValueOnce(new Error('no stat'))
     jest.mocked(execCpFromPod).mockClear()
 
     await runScriptStep(args, state)
@@ -301,6 +334,73 @@ describe('incremental workspace synchronization', () => {
     await runScriptStep(args, state)
     expect(workspaceCopies()).toHaveLength(1)
     expect(workspaceCopies()[0][4]).toBeUndefined()
+  })
+
+  it('retries a listing that lost its tail instead of deleting files', async () => {
+    await runScriptStep(args, state)
+    fs.writeFileSync(path.join(podWorkspace, 'repo', 'src', 'a.txt'), 'A2')
+    const complete = listPodWorkspace(podWorkspace)
+    // Cut at a line boundary: every later entry would look deleted.
+    const cut = complete.slice(
+      0,
+      complete.indexOf('\n', complete.length / 2) + 1
+    )
+    jest.mocked(execPodOutput).mockResolvedValueOnce(cut)
+    jest.mocked(execCpFromPod).mockClear()
+
+    await runScriptStep(args, state)
+
+    expect(execPodOutput).toHaveBeenCalledTimes(3)
+    expect(workspaceCopies()).toHaveLength(1)
+    expect(workspaceCopies()[0][4]).toBe('/__w/.workspace-sync-list')
+    const runnerRepo = path.join(runnerWorkspace, 'repo')
+    expect(fs.readFileSync(path.join(runnerRepo, 'src', 'a.txt'), 'utf8')).toBe(
+      'A2'
+    )
+    expect(fs.readFileSync(path.join(runnerRepo, 'src', 'b.txt'), 'utf8')).toBe(
+      'b'
+    )
+    expect(
+      fs.existsSync(path.join(runnerRepo, 'composite', 'action.yaml'))
+    ).toBe(true)
+  })
+
+  it('copies the whole workspace when every listing is incomplete', async () => {
+    await runScriptStep(args, state)
+    const complete = listPodWorkspace(podWorkspace)
+    const cut = complete.slice(
+      0,
+      complete.indexOf('\n', complete.length / 2) + 1
+    )
+    jest.mocked(execPodOutput).mockResolvedValue(cut)
+    jest.mocked(execCpFromPod).mockClear()
+
+    await runScriptStep(args, state)
+
+    expect(workspaceCopies()).toHaveLength(1)
+    expect(workspaceCopies()[0][4]).toBeUndefined()
+    expect(
+      fs.readFileSync(
+        path.join(runnerWorkspace, 'repo', 'src', 'b.txt'),
+        'utf8'
+      )
+    ).toBe('b')
+  })
+
+  it('copies the whole workspace when the file list arrives short', async () => {
+    await runScriptStep(args, state)
+    fs.writeFileSync(path.join(podWorkspace, 'repo', 'src', 'a.txt'), 'A2')
+    fs.writeFileSync(path.join(podWorkspace, 'repo', 'src', 'b.txt'), 'B2')
+    uploadLimit = 'repo/repo/src/a.txt\n'.length
+    jest.mocked(execCpFromPod).mockClear()
+
+    await runScriptStep(args, state)
+
+    expect(workspaceCopies()).toHaveLength(1)
+    expect(workspaceCopies()[0][4]).toBeUndefined()
+    const runnerSrc = path.join(runnerWorkspace, 'repo', 'src')
+    expect(fs.readFileSync(path.join(runnerSrc, 'a.txt'), 'utf8')).toBe('A2')
+    expect(fs.readFileSync(path.join(runnerSrc, 'b.txt'), 'utf8')).toBe('B2')
   })
 
   it('falls back to a full copy when the changed copy fails', async () => {
@@ -346,16 +446,18 @@ describe('incremental workspace synchronization', () => {
 })
 
 describe('workspace listing', () => {
+  const parseListing = (listing: string) =>
+    parseManifest(`${listing}\nend of workspace listing\n`)
   const entry = (mode: string, mtime: number, ino: number, name: string) =>
     `${mode} 1 ${mtime} ${mtime} ${ino} ./${name}`
 
   it('treats files written in the same second as the listing as changed', () => {
-    const previous = parseManifest(
+    const previous = parseListing(
       ['100', entry('81a4', 100, 1, 'same'), entry('81a4', 50, 2, 'old')].join(
         '\n'
       )
     )
-    const next = parseManifest(
+    const next = parseListing(
       ['200', entry('81a4', 100, 1, 'same'), entry('81a4', 50, 2, 'old')].join(
         '\n'
       )
@@ -368,8 +470,19 @@ describe('workspace listing', () => {
     })
   })
 
+  it('lists a directory whose permissions changed', () => {
+    const previous = parseListing(
+      ['100', entry('41ed', 50, 1, 'dir')].join('\n')
+    )
+    const next = parseListing(['200', entry('41e8', 50, 1, 'dir')].join('\n'))
+
+    expect(diffManifests(previous, next).directories).toEqual([
+      { path: 'dir', mode: 0o750 }
+    ])
+  })
+
   it('removes only the top of a deleted tree', () => {
-    const previous = parseManifest(
+    const previous = parseListing(
       [
         '100',
         entry('41ed', 50, 1, 'dir'),
@@ -377,15 +490,21 @@ describe('workspace listing', () => {
         entry('81a4', 50, 3, 'dir/sub/file')
       ].join('\n')
     )
-    const next = parseManifest('200\n')
+    const next = parseListing('200\n')
 
     expect(diffManifests(previous, next).remove).toEqual(['dir'])
   })
 
   it('rejects paths that leave the workspace', () => {
     expect(() =>
-      parseManifest(['100', entry('81a4', 50, 1, '../escape')].join('\n'))
+      parseListing(['100', entry('81a4', 50, 1, '../escape')].join('\n'))
     ).toThrow('Unexpected workspace path')
+  })
+
+  it('rejects a listing without its end line', () => {
+    expect(() =>
+      parseManifest(['100', entry('81a4', 50, 1, 'f')].join('\n'))
+    ).toThrow('Workspace listing is incomplete')
   })
 
   it('lists the workspace with one entry per line', () => {

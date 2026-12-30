@@ -18,6 +18,10 @@ const S_IFMT = 0o170000
 const S_IFDIR = 0o040000
 const POD_FILE_LIST = '/__w/.workspace-sync-list'
 const NEWLINE = '\n'
+// Exec output can lose its tail, and a listing cut at a line boundary would
+// make files look deleted. The listing ends with this line only when complete.
+const END_OF_LISTING = 'end of workspace listing'
+const LISTING_ATTEMPTS = 2
 
 export interface WorkspaceEntry {
   mode: number
@@ -37,8 +41,9 @@ export interface WorkspaceManifest {
 export interface WorkspaceChanges {
   // Files and symlinks to copy from the pod.
   copy: string[]
-  // Directories to create on the runner.
-  directories: string[]
+  // Directories to create on the runner or whose permissions changed, with
+  // the pod's mode.
+  directories: { path: string; mode: number }[]
   // Paths to delete on the runner before applying the rest.
   remove: string[]
 }
@@ -59,12 +64,18 @@ export function manifestCommand(workspaceInPod: string): string {
     `cd ${shlex.quote(workspaceInPod)} || exit 1`,
     'date +%s',
     `if [ -n "$(find . -name '*${NEWLINE}*' | head -n 1)" ]; then echo 'file name contains a newline' >&2; exit 3; fi`,
-    `find . ! -path . -exec stat -c '%f %s %Y %Z %i %n' {} +`
+    `find . ! -path . -exec stat -c '%f %s %Y %Z %i %n' {} + && echo '${END_OF_LISTING}'`
   ].join(NEWLINE)
 }
 
 export function parseManifest(output: string): WorkspaceManifest {
   const lines = output.split(NEWLINE)
+  while (lines.length > 0 && lines[lines.length - 1] === '') {
+    lines.pop()
+  }
+  if (lines.pop() !== END_OF_LISTING) {
+    throw new Error('Workspace listing is incomplete')
+  }
   const time = Number(lines[0])
   if (!lines[0] || !Number.isSafeInteger(time)) {
     throw new Error('Workspace listing has no start time')
@@ -120,7 +131,7 @@ export function diffManifests(
   next: WorkspaceManifest
 ): WorkspaceChanges {
   const copy: string[] = []
-  const directories: string[] = []
+  const directories: { path: string; mode: number }[] = []
   const removed = new Set<string>()
 
   for (const [path, entry] of next.entries) {
@@ -131,8 +142,8 @@ export function diffManifests(
       removed.add(path)
     }
     if (isDirectory(entry)) {
-      if (!old || typeChanged) {
-        directories.push(path)
+      if (!old || typeChanged || old.mode !== entry.mode) {
+        directories.push({ path, mode: entry.mode & 0o7777 })
       }
     } else if (!old || typeChanged || hasChanged(previous, old, entry)) {
       copy.push(path)
@@ -148,7 +159,8 @@ export function diffManifests(
   const remove = [...removed]
     .sort()
     .filter(path => !hasRemovedAncestor(path, removed))
-  return { copy, directories: directories.sort(), remove }
+  directories.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0))
+  return { copy, directories, remove }
 }
 
 function hasRemovedAncestor(path: string, removed: Set<string>): boolean {
@@ -172,18 +184,23 @@ export async function syncWorkspace(
 
   let next: WorkspaceManifest | undefined
   if (process.env.ACTIONS_RUNNER_HOOK_WORKSPACE_SYNC !== 'full') {
-    try {
-      next = parseManifest(
-        await execPodOutput(podName, JOB_CONTAINER_NAME, [
-          'sh',
-          '-c',
-          manifestCommand(`/__w/${name}`)
-        ])
-      )
-    } catch (error) {
-      core.debug(
-        `Listing the job pod workspace failed, copying all of it: ${formatError(error)}`
-      )
+    for (let attempt = 1; !next && attempt <= LISTING_ATTEMPTS; attempt++) {
+      try {
+        next = parseManifest(
+          await execPodOutput(podName, JOB_CONTAINER_NAME, [
+            'sh',
+            '-c',
+            manifestCommand(`/__w/${name}`)
+          ])
+        )
+      } catch (error) {
+        core.debug(
+          `Listing the job pod workspace failed (attempt ${attempt}): ${formatError(error)}`
+        )
+      }
+    }
+    if (!next) {
+      core.debug('Copying all of the job pod workspace')
     }
   }
   const previous = next
@@ -257,7 +274,12 @@ async function applyChanges(
     if (changes.copy.length > 0) {
       const list = changes.copy.map(path => `${name}/${path}\n`).join('')
       await execPodStep(
-        ['sh', '-c', `cat > ${POD_FILE_LIST}`],
+        // A short list would silently skip changed files.
+        [
+          'sh',
+          '-c',
+          `cat > ${POD_FILE_LIST} && [ "$(wc -c < ${POD_FILE_LIST})" -eq ${Buffer.byteLength(list)} ]`
+        ],
         podName,
         JOB_CONTAINER_NAME,
         Readable.from([list])
@@ -271,7 +293,7 @@ async function applyChanges(
         force: true
       })
     }
-    for (const path of changes.directories) {
+    for (const { path } of changes.directories) {
       await ensureDirectory(workspace, path)
     }
     const stagedWorkspace = join(staging, name)
@@ -289,6 +311,15 @@ async function applyChanges(
       }
       // rename replaces a file or symlink without following it.
       await fs.promises.rename(source, target)
+    }
+    // Apply modes as a full copy's extraction does, once the contents are in
+    // place and deepest first, so a read-only directory cannot block them.
+    const umask = process.umask()
+    for (const { path, mode } of [...changes.directories].reverse()) {
+      const target = join(workspace, path)
+      if ((await lstatOrUndefined(target))?.isDirectory()) {
+        await fs.promises.chmod(target, mode & 0o777 & ~umask)
+      }
     }
   } finally {
     await fs.promises.rm(staging, { recursive: true, force: true })
