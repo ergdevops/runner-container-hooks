@@ -759,7 +759,8 @@ export async function execCpFromPod(
     } catch (error) {
       core.debug(`Attempt ${attempt + 1} failed: ${error}`)
       attempt++
-      if (attempt >= 30) {
+      // A partial copy is not retried: the caller falls back to a full one.
+      if (attempt >= (fileList ? 1 : 30)) {
         throw new Error(
           `execCpFromPod failed after ${attempt} attempts: ${formatError(error)}`
         )
