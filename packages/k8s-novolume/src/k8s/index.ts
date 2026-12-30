@@ -396,17 +396,36 @@ export async function execCalculateOutputHashSorted(
   containerName: string,
   command: string[]
 ): Promise<string> {
+  const output = await execPodOutput(podName, containerName, command)
+
+  // Sort lines for consistent ordering across platforms
+  const sortedOutput =
+    output
+      .split('\n')
+      .filter(line => line.length > 0)
+      .sort()
+      .join('\n') + '\n'
+
+  const hash = createHash('sha256')
+  hash.update(sortedOutput)
+  return hash.digest('hex')
+}
+
+// Runs a command in the pod and returns its stdout. Fails when the command
+// does not exit successfully.
+export async function execPodOutput(
+  podName: string,
+  containerName: string,
+  command: string[]
+): Promise<string> {
   const exec = new k8s.Exec(kc)
 
-  let output = ''
+  // Keep raw chunks: a multi-byte character can span two of them.
+  const chunks: Buffer[] = []
   const outputWriter = new stream.Writable({
     write(chunk, _enc, cb) {
-      try {
-        output += chunk.toString('utf8')
-        cb()
-      } catch (e) {
-        cb(e as Error)
-      }
+      chunks.push(Buffer.from(chunk))
+      cb()
     }
   })
 
@@ -459,18 +478,7 @@ export async function execCalculateOutputHashSorted(
   }
 
   outputWriter.end()
-
-  // Sort lines for consistent ordering across platforms
-  const sortedOutput =
-    output
-      .split('\n')
-      .filter(line => line.length > 0)
-      .sort()
-      .join('\n') + '\n'
-
-  const hash = createHash('sha256')
-  hash.update(sortedOutput)
-  return hash.digest('hex')
+  return Buffer.concat(chunks).toString('utf8')
 }
 
 export async function localCalculateOutputHashSorted(
@@ -639,11 +647,14 @@ function isWithinDirectory(dir: string, file: string): boolean {
   )
 }
 
+// With fileList, only the paths listed in that pod file are copied. Each line
+// must start with the basename of containerPath, as in a full copy's archive.
 export async function execCpFromPod(
   podName: string,
   containerPath: string,
   parentRunnerPath: string,
-  workspacePathInArchive?: string
+  workspacePathInArchive?: string,
+  fileList?: string
 ): Promise<void> {
   const targetRunnerPath = `${parentRunnerPath}/${path.basename(containerPath)}`
   const workspace = workspacePathInArchive
@@ -666,7 +677,7 @@ export async function execCpFromPod(
         '-',
         '-C',
         containerPaths.join('/') || '/',
-        dirname
+        ...(fileList ? ['-T', fileList] : [dirname])
       ]
       const writerStream = tar.extract(parentRunnerPath, {
         ignore: (name: string, header: { type: string; linkname: string }) => {
