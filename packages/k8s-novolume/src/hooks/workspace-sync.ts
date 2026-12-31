@@ -13,7 +13,7 @@ import { JOB_CONTAINER_NAME } from './constants'
 // compares the list with the one taken after the previous step, and copies
 // back only what changed. Anything unexpected falls back to a full copy.
 
-const STATE_VERSION = 1
+const STATE_VERSION = 2
 const S_IFMT = 0o170000
 const S_IFDIR = 0o040000
 const POD_FILE_LIST = '/__w/.workspace-sync-list'
@@ -23,12 +23,19 @@ const NEWLINE = '\n'
 const END_OF_LISTING = 'end of workspace listing'
 const LISTING_ATTEMPTS = 2
 
+class IncompleteListingError extends Error {
+  constructor() {
+    super('Workspace listing is incomplete')
+  }
+}
+
 export interface WorkspaceEntry {
   mode: number
   size: number
   mtime: number
   ctime: number
-  inode: number
+  // A string: 64-bit inode numbers can exceed Number.MAX_SAFE_INTEGER.
+  inode: string
 }
 
 export interface WorkspaceManifest {
@@ -53,7 +60,7 @@ interface WorkspaceState {
   pod: string
   workspace: string
   time: number
-  entries: [string, number, number, number, number, number][]
+  entries: [string, number, number, number, number, string][]
 }
 
 export function manifestCommand(workspaceInPod: string): string {
@@ -74,7 +81,7 @@ export function parseManifest(output: string): WorkspaceManifest {
     lines.pop()
   }
   if (lines.pop() !== END_OF_LISTING) {
-    throw new Error('Workspace listing is incomplete')
+    throw new IncompleteListingError()
   }
   const time = Number(lines[0])
   if (!lines[0] || !Number.isSafeInteger(time)) {
@@ -85,7 +92,9 @@ export function parseManifest(output: string): WorkspaceManifest {
     if (!line) {
       continue
     }
-    const match = /^([0-9a-f]+) (\d+) (\d+) (\d+) (\d+) \.\/(.+)$/.exec(line)
+    const match = /^([0-9a-f]+) (\d+) (-?\d+) (-?\d+) (\d+) \.\/(.+)$/.exec(
+      line
+    )
     if (!match) {
       throw new Error(`Unexpected workspace listing line: ${line}`)
     }
@@ -98,7 +107,7 @@ export function parseManifest(output: string): WorkspaceManifest {
       size: Number(match[2]),
       mtime: Number(match[3]),
       ctime: Number(match[4]),
-      inode: Number(match[5])
+      inode: match[5]
     })
   }
   return { time, entries }
@@ -194,13 +203,18 @@ export async function syncWorkspace(
           ])
         )
       } catch (error) {
-        core.debug(
+        core.info(
           `Listing the job pod workspace failed (attempt ${attempt}): ${formatError(error)}`
         )
+        // Only output that lost its tail can succeed on a retry; a missing
+        // stat -c or a file name with a newline fails every time.
+        if (!(error instanceof IncompleteListingError)) {
+          break
+        }
       }
     }
     if (!next) {
-      core.debug('Copying all of the job pod workspace')
+      core.info('Copying all of the job pod workspace')
     }
   }
   const previous = next
@@ -212,14 +226,20 @@ export async function syncWorkspace(
   if (next && previous) {
     try {
       const changes = diffManifests(previous, next)
-      await applyChanges(podName, workspace, workdir, changes)
+      await applyChanges(
+        podName,
+        workspace,
+        workdir,
+        changes,
+        existingDirectories(previous, next)
+      )
       await saveState(statePath, podName, workspace, next)
       core.debug(
         `Workspace synchronized: ${changes.copy.length} copied, ${changes.directories.length} directories created, ${changes.remove.length} removed`
       )
       return
     } catch (error) {
-      core.debug(
+      core.info(
         `Copying changed workspace files failed, copying all of it: ${formatError(error)}`
       )
     }
@@ -254,11 +274,28 @@ async function copyWorkspace(
   }
 }
 
+// Directories in both listings. The runner copy already has them, unless
+// something outside the hook changed it; then only a full copy can repair it.
+function existingDirectories(
+  previous: WorkspaceManifest,
+  next: WorkspaceManifest
+): Set<string> {
+  const existing = new Set<string>()
+  for (const [path, entry] of next.entries) {
+    const old = previous.entries.get(path)
+    if (old && isDirectory(old) && isDirectory(entry)) {
+      existing.add(path)
+    }
+  }
+  return existing
+}
+
 async function applyChanges(
   podName: string,
   workspace: string,
   workdir: string,
-  changes: WorkspaceChanges
+  changes: WorkspaceChanges,
+  existing: Set<string>
 ): Promise<void> {
   if (!(await lstatOrUndefined(workspace))?.isDirectory()) {
     throw new Error('Runner workspace is not a directory')
@@ -288,13 +325,14 @@ async function applyChanges(
     }
 
     for (const path of changes.remove) {
+      await checkParents(workspace, path, existing)
       await fs.promises.rm(join(workspace, path), {
         recursive: true,
         force: true
       })
     }
     for (const { path } of changes.directories) {
-      await ensureDirectory(workspace, path)
+      await ensureDirectory(workspace, path, existing)
     }
     const stagedWorkspace = join(staging, name)
     for (const path of changes.copy) {
@@ -302,10 +340,11 @@ async function applyChanges(
       const target = join(workspace, path)
       if (!(await lstatOrUndefined(source))) {
         // The copy omits pod-local symlinks; drop the runner's old version.
+        await checkParents(workspace, path, existing)
         await fs.promises.rm(target, { recursive: true, force: true })
         continue
       }
-      await ensureDirectory(workspace, dirname(path))
+      await ensureDirectory(workspace, dirname(path), existing)
       if ((await lstatOrUndefined(target))?.isDirectory()) {
         await fs.promises.rm(target, { recursive: true, force: true })
       }
@@ -327,22 +366,55 @@ async function applyChanges(
 }
 
 // Creates each missing directory under root without following symlinks, so a
-// runner-side link cannot redirect writes outside the workspace.
-async function ensureDirectory(root: string, path: string): Promise<void> {
+// runner-side link cannot redirect writes outside the workspace. A directory
+// that should already exist must not be recreated: files it held would be
+// missing.
+async function ensureDirectory(
+  root: string,
+  path: string,
+  existing: Set<string>
+): Promise<void> {
   if (path === '.' || path === '') {
     return
   }
+  const parts = path.split('/')
   let current = root
-  for (const part of path.split('/')) {
-    current = join(current, part)
+  for (let i = 0; i < parts.length; i++) {
+    current = join(current, parts[i])
     const stat = await lstatOrUndefined(current)
     if (stat?.isDirectory()) {
       continue
+    }
+    if (existing.has(parts.slice(0, i + 1).join('/'))) {
+      throw new Error(`Runner workspace changed outside the hook: ${current}`)
     }
     if (stat) {
       await fs.promises.rm(current, { recursive: true, force: true })
     }
     await fs.promises.mkdir(current)
+  }
+}
+
+// Removing a path under a runner-side link would delete files outside the
+// workspace, so every parent that exists must be a real directory.
+async function checkParents(
+  root: string,
+  path: string,
+  existing: Set<string>
+): Promise<void> {
+  const parts = path.split('/').slice(0, -1)
+  let current = root
+  for (let i = 0; i < parts.length; i++) {
+    current = join(current, parts[i])
+    const stat = await lstatOrUndefined(current)
+    if (stat?.isDirectory()) {
+      continue
+    }
+    if (stat || existing.has(parts.slice(0, i + 1).join('/'))) {
+      throw new Error(`Runner workspace changed outside the hook: ${current}`)
+    }
+    // A parent that is new in the pod holds nothing to remove yet.
+    return
   }
 }
 

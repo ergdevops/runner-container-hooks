@@ -24,7 +24,8 @@ jest.mock('../src/k8s', () => ({
 }))
 
 jest.mock('@actions/core', () => ({
-  debug: jest.fn()
+  debug: jest.fn(),
+  info: jest.fn()
 }))
 
 jest.mock('../src/k8s/utils', () => ({
@@ -290,6 +291,39 @@ describe('incremental workspace synchronization', () => {
     expect(fs.readFileSync(path.join(runnerSrc, 'a.txt'), 'utf8')).toBe('A2')
   })
 
+  it('does not remove files through a runner-side symlink', async () => {
+    await runScriptStep(args, state)
+    const outside = path.join(root, 'outside')
+    fs.mkdirSync(outside)
+    fs.writeFileSync(path.join(outside, 'b.txt'), 'keep')
+    const runnerSrc = path.join(runnerWorkspace, 'repo', 'src')
+    fs.rmSync(runnerSrc, { recursive: true })
+    fs.symlinkSync(outside, runnerSrc, 'dir')
+    fs.rmSync(path.join(podWorkspace, 'repo', 'src', 'b.txt'))
+
+    await runScriptStep(args, state)
+
+    expect(fs.readFileSync(path.join(outside, 'b.txt'), 'utf8')).toBe('keep')
+    expect(fs.lstatSync(runnerSrc).isDirectory()).toBe(true)
+    expect(fs.existsSync(path.join(runnerSrc, 'b.txt'))).toBe(false)
+    expect(fs.readFileSync(path.join(runnerSrc, 'a.txt'), 'utf8')).toBe('a')
+  })
+
+  it('copies the whole workspace when a runner directory went missing', async () => {
+    await runScriptStep(args, state)
+    const runnerSrc = path.join(runnerWorkspace, 'repo', 'src')
+    fs.rmSync(runnerSrc, { recursive: true })
+    fs.writeFileSync(path.join(podWorkspace, 'repo', 'src', 'a.txt'), 'A2')
+    jest.mocked(execCpFromPod).mockClear()
+
+    await runScriptStep(args, state)
+
+    const copies = workspaceCopies()
+    expect(copies[copies.length - 1][4]).toBeUndefined()
+    expect(fs.readFileSync(path.join(runnerSrc, 'a.txt'), 'utf8')).toBe('A2')
+    expect(fs.readFileSync(path.join(runnerSrc, 'b.txt'), 'utf8')).toBe('b')
+  })
+
   it('drops a changed entry that the copy leaves out', async () => {
     await runScriptStep(args, state)
     fs.writeFileSync(path.join(podWorkspace, 'repo', 'src', 'a.txt'), 'A2')
@@ -314,12 +348,14 @@ describe('incremental workspace synchronization', () => {
     fs.writeFileSync(path.join(podWorkspace, 'repo', 'src', 'a.txt'), 'A2')
     jest
       .mocked(execPodOutput)
-      .mockRejectedValueOnce(new Error('no stat'))
-      .mockRejectedValueOnce(new Error('no stat'))
+      .mockClear()
+      .mockRejectedValueOnce(new Error('stat: not found'))
     jest.mocked(execCpFromPod).mockClear()
 
     await runScriptStep(args, state)
 
+    // A failing command fails again: no retry, straight to the full copy.
+    expect(execPodOutput).toHaveBeenCalledTimes(1)
     expect(workspaceCopies()).toHaveLength(1)
     expect(workspaceCopies()[0][4]).toBeUndefined()
     expect(
@@ -499,6 +535,13 @@ describe('workspace listing', () => {
     expect(() =>
       parseListing(['100', entry('81a4', 50, 1, '../escape')].join('\n'))
     ).toThrow('Unexpected workspace path')
+  })
+
+  it('parses files with timestamps before 1970', () => {
+    const manifest = parseListing(
+      ['100', '81a4 1 -86400 -86400 1 ./old'].join('\n')
+    )
+    expect(manifest.entries.get('old')?.mtime).toBe(-86400)
   })
 
   it('rejects a listing without its end line', () => {
