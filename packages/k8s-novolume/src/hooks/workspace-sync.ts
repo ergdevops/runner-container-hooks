@@ -90,12 +90,13 @@ export function manifestCommand(
   return lines.join(NEWLINE)
 }
 
-// Finds the directories that hold an action manifest. node_modules and .git
+// Finds the directories that hold an action manifest, which may be a symlink.
+// node_modules and .git
 // never hold an action the runner loads, and are the largest trees to walk.
 export function actionSearchCommand(workspaceInPod: string): string {
   return [
     `cd ${shlex.quote(workspaceInPod)} || exit 1`,
-    `find . \\( -name node_modules -o -name .git \\) -prune -o \\( -name action.yml -o -name action.yaml \\) -type f -print && echo '${END_OF_SEARCH}'`
+    `find . \\( -name node_modules -o -name .git \\) -prune -o \\( -name action.yml -o -name action.yaml \\) \\( -type f -o -type l \\) -print && echo '${END_OF_SEARCH}'`
   ].join(NEWLINE)
 }
 
@@ -205,8 +206,18 @@ export function diffManifests(
       copy.push(path)
     }
   }
+  // A directory that is no longer listed can still hold listed entries, when
+  // only a subdirectory of it is listed now; removing it would delete them.
+  const kept = new Set<string>()
+  for (const path of next.entries.keys()) {
+    let parent = dirname(path)
+    while (parent !== '.' && parent !== '/' && !kept.has(parent)) {
+      kept.add(parent)
+      parent = dirname(parent)
+    }
+  }
   for (const path of previous.entries.keys()) {
-    if (!next.entries.has(path)) {
+    if (!next.entries.has(path) && !kept.has(path)) {
       removed.add(path)
     }
   }
@@ -575,8 +586,8 @@ export async function copyActionsToPod(
     // No saved copy, or the tree could not be read: copy it.
   }
   await fs.promises.rm(statePath, { force: true })
-  await execCpToPod(podName, runnerActions, '/__w/_actions')
-  if (signature) {
+  const verified = await execCpToPod(podName, runnerActions, '/__w/_actions')
+  if (signature && verified) {
     await fs.promises.writeFile(
       statePath,
       JSON.stringify({ pod: podName, signature })
@@ -585,28 +596,26 @@ export async function copyActionsToPod(
 }
 
 // Changes when an entry under root is added, removed, renamed or rewritten:
-// each of those changes the ctime of the entry or of its directory.
+// each of those changes the ctime of the entry or of its directory. Times are
+// summed, not reduced to the latest, so that an entry dated in the future
+// cannot hide a later rewrite of another one.
 async function treeSignature(root: string): Promise<string> {
   let count = 0
   let size = BigInt(0)
   // Nanosecond times exceed Number.MAX_SAFE_INTEGER, so keep them as bigint.
-  let latest = BigInt(0)
+  let times = BigInt(0)
   const pending = [root]
   while (pending.length > 0) {
     const current = pending.pop() as string
     const stat = await fs.promises.lstat(current, { bigint: true })
     count++
     size += stat.size
-    for (const time of [stat.mtimeNs, stat.ctimeNs]) {
-      if (time > latest) {
-        latest = time
-      }
-    }
+    times += stat.mtimeNs + stat.ctimeNs
     if (stat.isDirectory()) {
       for (const entry of await fs.promises.readdir(current)) {
         pending.push(join(current, entry))
       }
     }
   }
-  return `${count}:${size}:${latest}`
+  return `${count}:${size}:${times}`
 }

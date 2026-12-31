@@ -75,6 +75,7 @@ describe('runner workspace synchronization', () => {
           path.join(podRoot, path.relative('/__w', destination)),
           { recursive: true }
         )
+        return true
       })
     jest.mocked(execCpFromPod).mockImplementation(async (_, source, parent) => {
       await fs.promises.cp(

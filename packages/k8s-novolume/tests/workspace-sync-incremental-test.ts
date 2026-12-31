@@ -166,7 +166,7 @@ describe('incremental workspace synchronization', () => {
         }
         return 0
       })
-    jest.mocked(execCpToPod).mockResolvedValue(undefined)
+    jest.mocked(execCpToPod).mockResolvedValue(true)
     jest
       .mocked(execPodOutput)
       .mockImplementation(async () => listPodWorkspace(podWorkspace))
@@ -699,6 +699,7 @@ describe('action search', () => {
     expect(actionSearchCommand('/__w/repo')).toContain(
       '-name node_modules -o -name .git'
     )
+    expect(actionSearchCommand('/__w/repo')).toContain('-type f -o -type l')
     const command = manifestCommand('/__w/repo', ['./a', './b c'])
     expect(command).toContain("find ./a './b c' -exec stat")
     expect(manifestCommand('/__w/repo', [])).not.toContain('find')
@@ -711,6 +712,7 @@ describe('copying _actions to the job pod', () => {
 
   beforeEach(() => {
     jest.resetAllMocks()
+    jest.mocked(execCpToPod).mockResolvedValue(true)
     root = fs.mkdtempSync(path.join(os.tmpdir(), 'novolume-actions-copy-'))
     actions = path.join(root, '_actions')
     fs.mkdirSync(path.join(actions, 'owner', 'action', 'v1'), {
@@ -739,6 +741,27 @@ describe('copying _actions to the job pod', () => {
 
     await copyActionsToPod('pod-b', actions, root)
     expect(execCpToPod).toHaveBeenCalledTimes(3)
+  })
+
+  it('copies again when the last copy did not verify', async () => {
+    jest.mocked(execCpToPod).mockResolvedValueOnce(false)
+    await copyActionsToPod('pod-a', actions, root)
+    await copyActionsToPod('pod-a', actions, root)
+    await copyActionsToPod('pod-a', actions, root)
+    expect(execCpToPod).toHaveBeenCalledTimes(2)
+  })
+
+  it('copies again after a same-size rewrite behind a future timestamp', async () => {
+    const future = new Date(Date.now() + 365 * 24 * 3600 * 1000)
+    const ahead = path.join(actions, 'owner', 'action', 'v1', 'ahead.txt')
+    fs.writeFileSync(ahead, 'a')
+    fs.utimesSync(ahead, future, future)
+    const file = path.join(actions, 'owner', 'action', 'v1', 'action.yml')
+    await copyActionsToPod('pod-a', actions, root)
+
+    fs.writeFileSync(file, 'y')
+    await copyActionsToPod('pod-a', actions, root)
+    expect(execCpToPod).toHaveBeenCalledTimes(2)
   })
 
   it('copies again when the last copy failed', async () => {
@@ -797,6 +820,32 @@ describe('workspace listing', () => {
     const next = parseListing('200\n')
 
     expect(diffManifests(previous, next).remove).toEqual(['dir'])
+  })
+
+  it('keeps a directory that still holds listed entries', () => {
+    const previous = parseListing(
+      [
+        '100',
+        entry('41ed', 50, 1, 'a'),
+        entry('81a4', 50, 2, 'a/action.yml'),
+        entry('81a4', 50, 3, 'a/run.sh'),
+        entry('41ed', 50, 4, 'a/b'),
+        entry('81a4', 50, 5, 'a/b/action.yml')
+      ].join('\n')
+    )
+    const next = parseListing(
+      [
+        '200',
+        entry('41ed', 50, 4, 'a/b'),
+        entry('81a4', 50, 5, 'a/b/action.yml')
+      ].join('\n')
+    )
+
+    expect(diffManifests(previous, next)).toEqual({
+      copy: [],
+      directories: [],
+      remove: ['a/action.yml', 'a/run.sh']
+    })
   })
 
   it('rejects paths that leave the workspace', () => {
