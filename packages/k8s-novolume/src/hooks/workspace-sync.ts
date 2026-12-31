@@ -3,7 +3,7 @@ import * as core from '@actions/core'
 import { basename, dirname, isAbsolute, join } from 'path'
 import { Readable } from 'stream'
 import * as shlex from 'shlex'
-import { execCpFromPod, execPodOutput, execPodStep } from '../k8s'
+import { execCpFromPod, execCpToPod, execPodOutput, execPodStep } from '../k8s'
 import { formatError } from '../k8s/utils'
 import { JOB_CONTAINER_NAME } from './constants'
 
@@ -12,6 +12,11 @@ import { JOB_CONTAINER_NAME } from './constants'
 // is slow for large checkouts, so the hook lists the workspace in the pod,
 // compares the list with the one taken after the previous step, and copies
 // back only what changed. Anything unexpected falls back to a full copy.
+//
+// With ACTIONS_RUNNER_HOOK_WORKSPACE_SYNC=actions only directories holding an
+// action manifest (action.yml or action.yaml) are listed and copied, which is
+// what the runner reads for local and composite actions. The rest of the
+// workspace stays in the job pod, as it did before 0.9.0.
 
 const STATE_VERSION = 2
 const S_IFMT = 0o170000
@@ -22,6 +27,7 @@ const NEWLINE = '\n'
 // make files look deleted. The listing ends with this line only when complete.
 const END_OF_LISTING = 'end of workspace listing'
 const LISTING_ATTEMPTS = 2
+const STAT_FORMAT = "-exec stat -c '%f %s %Y %Z %i %n' {} +"
 
 class IncompleteListingError extends Error {
   constructor() {
@@ -71,7 +77,33 @@ export function manifestCommand(workspaceInPod: string): string {
     `cd ${shlex.quote(workspaceInPod)} || exit 1`,
     'date +%s',
     `if [ -n "$(find . -name '*${NEWLINE}*' | head -n 1)" ]; then echo 'file name contains a newline' >&2; exit 3; fi`,
-    `find . ! -path . -exec stat -c '%f %s %Y %Z %i %n' {} + && echo '${END_OF_LISTING}'`
+    `find . ! -path . ${STAT_FORMAT} && echo '${END_OF_LISTING}'`
+  ].join(NEWLINE)
+}
+
+// Lists only the directories that hold an action manifest, in the same format
+// as manifestCommand and in one exec. node_modules and .git never hold an
+// action the runner loads, and are the largest trees to walk. A manifest may be
+// a symlink. A directory inside another listed one is not listed again, and a
+// manifest at the workspace root lists the whole workspace.
+export function actionsManifestCommand(workspaceInPod: string): string {
+  const roots = [
+    `printf '%s\\n' "$found"`,
+    `sed -e '/^$/d' -e 's|/[^/]*$||'`,
+    'LC_ALL=C sort -u',
+    `awk 'substr($0, 1, 1) != "." { exit 3 } { for (i = 1; i <= n; i++) if (index($0, k[i] "/") == 1) next; k[++n] = $0; print }'`
+  ].join(' | ')
+  return [
+    `cd ${shlex.quote(workspaceInPod)} || exit 1`,
+    'date +%s',
+    `found=$(find . \\( -name node_modules -o -name .git \\) -prune -o \\( -name action.yml -o -name action.yaml \\) \\( -type f -o -type l \\) -print) || exit 1`,
+    `roots=$(${roots}) || { echo 'unexpected action search output' >&2; exit 3; }`,
+    `printf '%s\\n' "$roots" | while IFS= read -r root; do`,
+    `  [ -n "$root" ] || continue`,
+    `  if [ -n "$(find "$root" -name '*${NEWLINE}*' | head -n 1)" ]; then echo 'file name contains a newline' >&2; exit 3; fi`,
+    `  if [ "$root" = . ]; then find . ! -path . ${STAT_FORMAT} || exit 1; else find "$root" ${STAT_FORMAT} || exit 1; fi`,
+    'done || exit $?',
+    `echo '${END_OF_LISTING}'`
   ].join(NEWLINE)
 }
 
@@ -158,8 +190,18 @@ export function diffManifests(
       copy.push(path)
     }
   }
+  // A directory that is no longer listed can still hold listed entries, when
+  // only a subdirectory of it is listed now; removing it would delete them.
+  const kept = new Set<string>()
+  for (const path of next.entries.keys()) {
+    let parent = dirname(path)
+    while (parent !== '.' && parent !== '/' && !kept.has(parent)) {
+      kept.add(parent)
+      parent = dirname(parent)
+    }
+  }
   for (const path of previous.entries.keys()) {
-    if (!next.entries.has(path)) {
+    if (!next.entries.has(path) && !kept.has(path)) {
       removed.add(path)
     }
   }
@@ -189,17 +231,24 @@ export async function syncWorkspace(
   workdir: string
 ): Promise<void> {
   const name = basename(workspace)
-  const statePath = join(workdir, `.hook-sync-${name}.json`)
+  const mode = process.env.ACTIONS_RUNNER_HOOK_WORKSPACE_SYNC
+  const actionsOnly = mode === 'actions'
+  const statePath = join(
+    workdir,
+    actionsOnly ? `.hook-sync-${name}.actions.json` : `.hook-sync-${name}.json`
+  )
 
   let next: WorkspaceManifest | undefined
-  if (process.env.ACTIONS_RUNNER_HOOK_WORKSPACE_SYNC !== 'full') {
+  if (mode !== 'full') {
     for (let attempt = 1; !next && attempt <= LISTING_ATTEMPTS; attempt++) {
       try {
         next = parseManifest(
           await execPodOutput(podName, JOB_CONTAINER_NAME, [
             'sh',
             '-c',
-            manifestCommand(`/__w/${name}`)
+            actionsOnly
+              ? actionsManifestCommand(`/__w/${name}`)
+              : manifestCommand(`/__w/${name}`)
           ])
         )
       } catch (error) {
@@ -217,8 +266,11 @@ export async function syncWorkspace(
       core.info('Copying all of the job pod workspace')
     }
   }
+  // Only action directories are tracked in actions mode, so without a saved
+  // listing every one of them is new; the rest of the workspace is not copied.
   const previous = next
-    ? await loadState(statePath, podName, workspace)
+    ? ((await loadState(statePath, podName, workspace)) ??
+      (actionsOnly ? { time: 0, entries: new Map() } : undefined))
     : undefined
   // If anything below fails, the next step must not trust this state.
   await fs.promises.rm(statePath, { force: true })
@@ -484,4 +536,63 @@ async function saveState(
   const temporary = `${statePath}.tmp`
   await fs.promises.writeFile(temporary, JSON.stringify(state))
   await fs.promises.rename(temporary, statePath)
+}
+
+// The runner's _actions changes only when it downloads an action, for example
+// for a local composite action. Copying it into the job pod before every step
+// is slow when it is large, so it is copied again only when it changed since
+// the last copy into the same pod.
+export async function copyActionsToPod(
+  podName: string,
+  runnerActions: string,
+  workdir: string
+): Promise<void> {
+  const statePath = join(workdir, '.hook-actions.json')
+  let signature: string | undefined
+  try {
+    signature = await treeSignature(runnerActions)
+    const saved = JSON.parse(await fs.promises.readFile(statePath, 'utf8')) as {
+      pod?: string
+      signature?: string
+    }
+    if (saved.pod === podName && saved.signature === signature) {
+      core.debug('Runner _actions unchanged; not copying it to the job pod')
+      return
+    }
+  } catch {
+    // No saved copy, or the tree could not be read: copy it.
+  }
+  await fs.promises.rm(statePath, { force: true })
+  const verified = await execCpToPod(podName, runnerActions, '/__w/_actions')
+  if (signature && verified) {
+    await fs.promises.writeFile(
+      statePath,
+      JSON.stringify({ pod: podName, signature })
+    )
+  }
+}
+
+// Changes when an entry under root is added, removed, renamed or rewritten:
+// each of those changes the ctime of the entry or of its directory. Times are
+// summed, not reduced to the latest, so that an entry dated in the future
+// cannot hide a later rewrite of another one.
+async function treeSignature(root: string): Promise<string> {
+  let count = 0
+  let size = BigInt(0)
+  // Nanosecond times exceed Number.MAX_SAFE_INTEGER, so keep them as bigint.
+  let times = BigInt(0)
+  const pending = [root]
+  while (pending.length > 0) {
+    const current = pending.pop() as string
+    const stat = await fs.promises.lstat(current, { bigint: true })
+    count++
+    size += stat.size
+    times += stat.mtimeNs + stat.ctimeNs
+    if (stat.isDirectory()) {
+      for (const entry of await fs.promises.readdir(current)) {
+        pending.push(join(current, entry))
+      }
+    }
+  }
+  return `${count}:${size}:${times}`
 }

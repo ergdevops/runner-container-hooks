@@ -4,7 +4,7 @@ import { RunScriptStepArgs } from 'hooklib'
 import { execCpFromPod, execCpToPod, execPodStep } from '../k8s'
 import { formatError, writeRunScript } from '../k8s/utils'
 import { JOB_CONTAINER_NAME } from './constants'
-import { syncWorkspace } from './workspace-sync'
+import { copyActionsToPod, syncWorkspace } from './workspace-sync'
 import { dirname, isAbsolute, join, resolve } from 'path'
 
 export async function runScriptStep(
@@ -46,7 +46,7 @@ export async function runScriptStep(
   const runnerActions = join(workdir, '_actions')
   if (fs.existsSync(runnerActions)) {
     // Local composites can cause the runner to download actions after prepare_job.
-    await execCpToPod(state.jobPod, runnerActions, '/__w/_actions')
+    await copyActionsToPod(state.jobPod, runnerActions, workdir)
   }
   await execCpToPod(state.jobPod, runnerTemp, containerTempSrc)
 

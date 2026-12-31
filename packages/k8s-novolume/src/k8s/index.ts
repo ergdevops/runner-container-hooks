@@ -534,7 +534,7 @@ export async function execCpToPod(
   podName: string,
   runnerPath: string,
   containerPath: string
-): Promise<void> {
+): Promise<boolean> {
   core.debug(`Copying ${runnerPath} to pod ${podName} at ${containerPath}`)
 
   let attempt = 0
@@ -633,12 +633,14 @@ export async function execCpToPod(
         continue
       }
 
-      break
+      return true
     } catch (error) {
       core.debug(`Attempt ${i + 1} failed: ${error}`)
       await sleep(delay)
     }
   }
+  // Callers that cache the copy must not trust one that never matched.
+  return false
 }
 
 // tar-fs rejects a validated link whose target has a '..' after another segment, such as a/../b.

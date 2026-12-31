@@ -3,7 +3,10 @@ import * as os from 'os'
 import * as path from 'path'
 import { RunScriptStepArgs } from 'hooklib'
 import { runScriptStep } from '../src/hooks/run-script-step'
+import { spawnSync } from 'child_process'
 import {
+  actionsManifestCommand,
+  copyActionsToPod,
   diffManifests,
   manifestCommand,
   parseManifest
@@ -54,6 +57,35 @@ function listPodWorkspace(workspace: string): string {
   }
   walk('')
   return `${lines.join('\n')}\nend of workspace listing\n`
+}
+
+// Answers actionsManifestCommand as the pod would: a listing limited to the
+// directories that hold an action manifest, outside node_modules and .git.
+function answerActionsMode(workspace: string, command: string): string {
+  const full = listPodWorkspace(workspace).trimEnd().split('\n')
+  const lines = full.slice(1, -1)
+  const nameOf = (line: string): string => line.split(' ').slice(5).join(' ')
+  if (!command.includes('found=$(find')) {
+    throw new Error(`unexpected command: ${command}`)
+  }
+  const roots: string[] = []
+  const found = lines
+    .map(nameOf)
+    .filter(name => /\/action\.ya?ml$/.test(name))
+    .filter(name => !/(^|\/)(node_modules|\.git)\//.test(name))
+    .map(name => path.posix.dirname(name))
+  for (const dir of [...new Set(found)].sort()) {
+    if (!roots.some(root => dir === root || dir.startsWith(`${root}/`))) {
+      roots.push(dir)
+    }
+  }
+  const kept = lines.filter(line =>
+    roots.some(root => {
+      const name = nameOf(line)
+      return root === '.' || name === root || name.startsWith(`${root}/`)
+    })
+  )
+  return `${[full[0], ...kept].join('\n')}\nend of workspace listing\n`
 }
 
 function age(target: string): void {
@@ -140,7 +172,7 @@ describe('incremental workspace synchronization', () => {
         }
         return 0
       })
-    jest.mocked(execCpToPod).mockResolvedValue(undefined)
+    jest.mocked(execCpToPod).mockResolvedValue(true)
     jest
       .mocked(execPodOutput)
       .mockImplementation(async () => listPodWorkspace(podWorkspace))
@@ -481,6 +513,335 @@ describe('incremental workspace synchronization', () => {
   })
 })
 
+describe('actions-only workspace synchronization', () => {
+  let root: string
+  let podWorkspace: string
+  let runnerWorkspace: string
+  const originalEnv = { ...process.env }
+  const state = { jobPod: 'job-pod' }
+  const args: RunScriptStepArgs = {
+    workingDirectory: '/__w/repo/repo',
+    entryPoint: 'sh',
+    entryPointArgs: ['-c', 'true']
+  }
+
+  beforeEach(() => {
+    jest.resetAllMocks()
+    root = fs.mkdtempSync(path.join(os.tmpdir(), 'novolume-actions-'))
+    const runnerRoot = path.join(root, 'runner')
+    const podRoot = path.join(root, 'pod')
+    podWorkspace = path.join(podRoot, 'repo')
+    runnerWorkspace = path.join(runnerRoot, 'repo')
+    for (const directory of [
+      runnerWorkspace,
+      path.join(runnerRoot, '_temp'),
+      path.join(podWorkspace, 'repo', '.github', 'actions', 'setup'),
+      path.join(podWorkspace, 'repo', 'node_modules', 'pkg'),
+      path.join(podWorkspace, 'repo', 'src')
+    ]) {
+      fs.mkdirSync(directory, { recursive: true })
+    }
+    fs.writeFileSync(
+      path.join(
+        podWorkspace,
+        'repo',
+        '.github',
+        'actions',
+        'setup',
+        'action.yml'
+      ),
+      'runs:\n  using: composite\n'
+    )
+    fs.writeFileSync(
+      path.join(podWorkspace, 'repo', '.github', 'actions', 'setup', 'run.sh'),
+      'echo setup'
+    )
+    fs.writeFileSync(
+      path.join(podWorkspace, 'repo', 'node_modules', 'pkg', 'index.js'),
+      '1'
+    )
+    fs.writeFileSync(path.join(podWorkspace, 'repo', 'src', 'a.txt'), 'a')
+    age(podWorkspace)
+    process.env.RUNNER_WORKSPACE = runnerWorkspace
+    process.env.RUNNER_TEMP = path.join(runnerRoot, '_temp')
+    process.env.ACTIONS_RUNNER_HOOK_WORKSPACE_SYNC = 'actions'
+    jest.mocked(writeRunScript).mockImplementation(() => {
+      const runnerPath = path.join(runnerRoot, '_temp', 'script.sh')
+      fs.writeFileSync(runnerPath, 'true')
+      return { runnerPath, containerPath: '/__w/_temp/script.sh' }
+    })
+    jest
+      .mocked(execPodStep)
+      .mockImplementation(async (command, _, __, stdin) => {
+        const match = /^cat > \/__w\/(\S+) && /.exec(command[2] ?? '')
+        if (match && stdin) {
+          const chunks: Buffer[] = []
+          for await (const chunk of stdin) {
+            chunks.push(Buffer.from(chunk))
+          }
+          fs.writeFileSync(path.join(podRoot, match[1]), Buffer.concat(chunks))
+        }
+        return 0
+      })
+    jest
+      .mocked(execPodOutput)
+      .mockImplementation(async (_, __, command) =>
+        answerActionsMode(podWorkspace, command[2])
+      )
+    jest
+      .mocked(execCpFromPod)
+      .mockImplementation(async (_, source, parent, __, fileList) => {
+        if (!fileList) {
+          return
+        }
+        const list = fs.readFileSync(
+          path.join(podRoot, path.relative('/__w', fileList)),
+          'utf8'
+        )
+        for (const entry of list.split('\n').filter(Boolean)) {
+          const target = path.join(parent, entry)
+          await fs.promises.mkdir(path.dirname(target), { recursive: true })
+          await fs.promises.cp(path.join(podRoot, entry), target, {
+            recursive: true,
+            verbatimSymlinks: true
+          })
+        }
+      })
+  })
+
+  afterEach(() => {
+    process.env = { ...originalEnv }
+    fs.rmSync(root, { recursive: true, force: true })
+  })
+
+  const runnerAction = (): string =>
+    path.join(runnerWorkspace, 'repo', '.github', 'actions', 'setup')
+
+  it('copies only action directories, never the whole workspace', async () => {
+    await runScriptStep(args, state)
+
+    expect(
+      jest
+        .mocked(execCpFromPod)
+        .mock.calls.filter(call => !call[4] && call[1] === '/__w/repo')
+    ).toHaveLength(0)
+    expect(
+      fs.readFileSync(path.join(runnerAction(), 'action.yml'), 'utf8')
+    ).toContain('composite')
+    expect(fs.readFileSync(path.join(runnerAction(), 'run.sh'), 'utf8')).toBe(
+      'echo setup'
+    )
+    expect(fs.existsSync(path.join(runnerWorkspace, 'repo', 'src'))).toBe(false)
+    expect(
+      fs.existsSync(path.join(runnerWorkspace, 'repo', 'node_modules'))
+    ).toBe(false)
+  })
+
+  it('copies a changed action file and removes a deleted action', async () => {
+    await runScriptStep(args, state)
+    const podAction = path.join(
+      podWorkspace,
+      'repo',
+      '.github',
+      'actions',
+      'setup'
+    )
+    fs.writeFileSync(path.join(podAction, 'run.sh'), 'echo changed')
+    fs.writeFileSync(path.join(podWorkspace, 'repo', 'src', 'a.txt'), 'A2')
+    jest.mocked(execCpFromPod).mockClear()
+
+    await runScriptStep(args, state)
+
+    expect(fs.readFileSync(path.join(runnerAction(), 'run.sh'), 'utf8')).toBe(
+      'echo changed'
+    )
+    expect(fs.existsSync(path.join(runnerWorkspace, 'repo', 'src'))).toBe(false)
+
+    fs.rmSync(podAction, { recursive: true })
+    await runScriptStep(args, state)
+    expect(fs.existsSync(runnerAction())).toBe(false)
+  })
+
+  it('lists the pod workspace with one exec per step', async () => {
+    await runScriptStep(args, state)
+    jest.mocked(execPodOutput).mockClear()
+
+    await runScriptStep(args, state)
+
+    expect(execPodOutput).toHaveBeenCalledTimes(1)
+  })
+
+  it('copies nothing back when the workspace has no action', async () => {
+    fs.rmSync(path.join(podWorkspace, 'repo', '.github'), { recursive: true })
+
+    await runScriptStep(args, state)
+
+    expect(
+      jest
+        .mocked(execCpFromPod)
+        .mock.calls.filter(call => call[1] === '/__w/repo')
+    ).toHaveLength(0)
+  })
+})
+
+// The listing needs GNU or BusyBox stat -c, which macOS stat lacks.
+const hasStatC = spawnSync('stat', ['-c', '%s', '.']).status === 0
+
+describe('action directory listing', () => {
+  let workspace: string
+
+  const list = (): { status: number | null; names: string[] } => {
+    const result = spawnSync('sh', ['-c', actionsManifestCommand(workspace)], {
+      encoding: 'utf8'
+    })
+    const lines = result.stdout.split('\n').filter(Boolean)
+    if (result.status === 0) {
+      expect(lines.pop()).toBe('end of workspace listing')
+      lines.shift()
+    }
+    return {
+      status: result.status,
+      names: lines.map(line => line.split(' ').slice(5).join(' ')).sort()
+    }
+  }
+  const write = (relative: string): void => {
+    fs.mkdirSync(path.dirname(path.join(workspace, relative)), {
+      recursive: true
+    })
+    fs.writeFileSync(path.join(workspace, relative), 'x')
+  }
+
+  beforeEach(() => {
+    workspace = fs.mkdtempSync(path.join(os.tmpdir(), 'novolume-actions-list-'))
+  })
+
+  afterEach(() => {
+    fs.rmSync(workspace, { recursive: true, force: true })
+  })
+
+  const shellIt = hasStatC ? it : it.skip
+
+  shellIt(
+    'lists each action directory once, outside node_modules and .git',
+    () => {
+      write('a/action.yml')
+      write('a/run.sh')
+      write('a/inner/action.yaml')
+      write('b c/action.yml')
+      write('node_modules/x/action.yml')
+      write('.git/action.yml')
+      write('src/file')
+      fs.mkdirSync(path.join(workspace, 'd'))
+      fs.symlinkSync('../a/action.yml', path.join(workspace, 'd', 'action.yml'))
+
+      expect(list()).toEqual({
+        status: 0,
+        names: [
+          './a',
+          './a/action.yml',
+          './a/inner',
+          './a/inner/action.yaml',
+          './a/run.sh',
+          './b c',
+          './b c/action.yml',
+          './d',
+          './d/action.yml'
+        ]
+      })
+    }
+  )
+
+  shellIt('lists nothing when the workspace has no action', () => {
+    write('src/file')
+    expect(list()).toEqual({ status: 0, names: [] })
+  })
+
+  shellIt('lists the whole workspace for an action at its root', () => {
+    write('action.yml')
+    write('x/file')
+    expect(list().names).toEqual(['./action.yml', './x', './x/file'])
+  })
+
+  shellIt('refuses a file name with a newline', () => {
+    write('a/action.yml')
+    write('a/bad\nname')
+    expect(list().status).toBe(3)
+  })
+
+  it('runs the search and the listing in one command', () => {
+    const command = actionsManifestCommand('/__w/repo')
+    expect(command).toContain('-name node_modules -o -name .git')
+    expect(command).toContain('-type f -o -type l')
+    expect(command).toContain('end of workspace listing')
+  })
+})
+
+describe('copying _actions to the job pod', () => {
+  let root: string
+  let actions: string
+
+  beforeEach(() => {
+    jest.resetAllMocks()
+    jest.mocked(execCpToPod).mockResolvedValue(true)
+    root = fs.mkdtempSync(path.join(os.tmpdir(), 'novolume-actions-copy-'))
+    actions = path.join(root, '_actions')
+    fs.mkdirSync(path.join(actions, 'owner', 'action', 'v1'), {
+      recursive: true
+    })
+    fs.writeFileSync(
+      path.join(actions, 'owner', 'action', 'v1', 'action.yml'),
+      'x'
+    )
+  })
+
+  afterEach(() => {
+    fs.rmSync(root, { recursive: true, force: true })
+  })
+
+  it('copies again only after a change or for another pod', async () => {
+    await copyActionsToPod('pod-a', actions, root)
+    await copyActionsToPod('pod-a', actions, root)
+    expect(execCpToPod).toHaveBeenCalledTimes(1)
+
+    fs.mkdirSync(path.join(actions, 'owner', 'other', 'v2'), {
+      recursive: true
+    })
+    await copyActionsToPod('pod-a', actions, root)
+    expect(execCpToPod).toHaveBeenCalledTimes(2)
+
+    await copyActionsToPod('pod-b', actions, root)
+    expect(execCpToPod).toHaveBeenCalledTimes(3)
+  })
+
+  it('copies again when the last copy did not verify', async () => {
+    jest.mocked(execCpToPod).mockResolvedValueOnce(false)
+    await copyActionsToPod('pod-a', actions, root)
+    await copyActionsToPod('pod-a', actions, root)
+    await copyActionsToPod('pod-a', actions, root)
+    expect(execCpToPod).toHaveBeenCalledTimes(2)
+  })
+
+  it('copies again after a same-size rewrite behind a future timestamp', async () => {
+    const future = new Date(Date.now() + 365 * 24 * 3600 * 1000)
+    const ahead = path.join(actions, 'owner', 'action', 'v1', 'ahead.txt')
+    fs.writeFileSync(ahead, 'a')
+    fs.utimesSync(ahead, future, future)
+    const file = path.join(actions, 'owner', 'action', 'v1', 'action.yml')
+    await copyActionsToPod('pod-a', actions, root)
+
+    fs.writeFileSync(file, 'y')
+    await copyActionsToPod('pod-a', actions, root)
+    expect(execCpToPod).toHaveBeenCalledTimes(2)
+  })
+
+  it('copies again when the last copy failed', async () => {
+    jest.mocked(execCpToPod).mockRejectedValueOnce(new Error('copy failed'))
+    await expect(copyActionsToPod('pod-a', actions, root)).rejects.toThrow()
+    await copyActionsToPod('pod-a', actions, root)
+    expect(execCpToPod).toHaveBeenCalledTimes(2)
+  })
+})
+
 describe('workspace listing', () => {
   const parseListing = (listing: string) =>
     parseManifest(`${listing}\nend of workspace listing\n`)
@@ -529,6 +890,32 @@ describe('workspace listing', () => {
     const next = parseListing('200\n')
 
     expect(diffManifests(previous, next).remove).toEqual(['dir'])
+  })
+
+  it('keeps a directory that still holds listed entries', () => {
+    const previous = parseListing(
+      [
+        '100',
+        entry('41ed', 50, 1, 'a'),
+        entry('81a4', 50, 2, 'a/action.yml'),
+        entry('81a4', 50, 3, 'a/run.sh'),
+        entry('41ed', 50, 4, 'a/b'),
+        entry('81a4', 50, 5, 'a/b/action.yml')
+      ].join('\n')
+    )
+    const next = parseListing(
+      [
+        '200',
+        entry('41ed', 50, 4, 'a/b'),
+        entry('81a4', 50, 5, 'a/b/action.yml')
+      ].join('\n')
+    )
+
+    expect(diffManifests(previous, next)).toEqual({
+      copy: [],
+      directories: [],
+      remove: ['a/action.yml', 'a/run.sh']
+    })
   })
 
   it('rejects paths that leave the workspace', () => {
