@@ -27,7 +27,7 @@ const NEWLINE = '\n'
 // make files look deleted. The listing ends with this line only when complete.
 const END_OF_LISTING = 'end of workspace listing'
 const LISTING_ATTEMPTS = 2
-const END_OF_SEARCH = 'end of action search'
+const STAT_FORMAT = "-exec stat -c '%f %s %Y %Z %i %n' {} +"
 
 class IncompleteListingError extends Error {
   constructor() {
@@ -69,58 +69,42 @@ interface WorkspaceState {
   entries: [string, number, number, number, number, string][]
 }
 
-export function manifestCommand(
-  workspaceInPod: string,
-  roots: string[] = ['.']
-): string {
+export function manifestCommand(workspaceInPod: string): string {
   // stat -c is already required by listDirAllCommand. A file name with a
   // newline cannot be listed one per line, so those workspaces are copied in
   // full.
-  const lines = [`cd ${shlex.quote(workspaceInPod)} || exit 1`, 'date +%s']
-  if (roots.length === 0) {
-    lines.push(`echo '${END_OF_LISTING}'`)
-  } else {
-    const paths = roots.map(root => shlex.quote(root)).join(' ')
-    const exclude = roots.includes('.') ? ' ! -path .' : ''
-    lines.push(
-      `if [ -n "$(find ${paths} -name '*${NEWLINE}*' | head -n 1)" ]; then echo 'file name contains a newline' >&2; exit 3; fi`,
-      `find ${paths}${exclude} -exec stat -c '%f %s %Y %Z %i %n' {} + && echo '${END_OF_LISTING}'`
-    )
-  }
-  return lines.join(NEWLINE)
-}
-
-// Finds the directories that hold an action manifest, which may be a symlink.
-// node_modules and .git
-// never hold an action the runner loads, and are the largest trees to walk.
-export function actionSearchCommand(workspaceInPod: string): string {
   return [
     `cd ${shlex.quote(workspaceInPod)} || exit 1`,
-    `find . \\( -name node_modules -o -name .git \\) -prune -o \\( -name action.yml -o -name action.yaml \\) \\( -type f -o -type l \\) -print && echo '${END_OF_SEARCH}'`
+    'date +%s',
+    `if [ -n "$(find . -name '*${NEWLINE}*' | head -n 1)" ]; then echo 'file name contains a newline' >&2; exit 3; fi`,
+    `find . ! -path . ${STAT_FORMAT} && echo '${END_OF_LISTING}'`
   ].join(NEWLINE)
 }
 
-// Returns the action directories from the search output, without any that sit
-// inside another one, since listing a directory includes its subdirectories.
-export function parseActionSearch(output: string): string[] {
-  const lines = output.split(NEWLINE).filter(line => line !== '')
-  if (lines.pop() !== END_OF_SEARCH) {
-    throw new IncompleteListingError()
-  }
-  const directories = [...new Set(lines.map(line => dirname(line)))].sort()
-  const roots: string[] = []
-  for (const directory of directories) {
-    if (!directory.startsWith('.')) {
-      throw new Error(`Unexpected action search line: ${directory}`)
-    }
-    if (directory === '.') {
-      return ['.']
-    }
-    if (!roots.some(root => directory.startsWith(`${root}/`))) {
-      roots.push(directory)
-    }
-  }
-  return roots
+// Lists only the directories that hold an action manifest, in the same format
+// as manifestCommand and in one exec. node_modules and .git never hold an
+// action the runner loads, and are the largest trees to walk. A manifest may be
+// a symlink. A directory inside another listed one is not listed again, and a
+// manifest at the workspace root lists the whole workspace.
+export function actionsManifestCommand(workspaceInPod: string): string {
+  const roots = [
+    `printf '%s\\n' "$found"`,
+    `sed -e '/^$/d' -e 's|/[^/]*$||'`,
+    'LC_ALL=C sort -u',
+    `awk 'substr($0, 1, 1) != "." { exit 3 } { for (i = 1; i <= n; i++) if (index($0, k[i] "/") == 1) next; k[++n] = $0; print }'`
+  ].join(' | ')
+  return [
+    `cd ${shlex.quote(workspaceInPod)} || exit 1`,
+    'date +%s',
+    `found=$(find . \\( -name node_modules -o -name .git \\) -prune -o \\( -name action.yml -o -name action.yaml \\) \\( -type f -o -type l \\) -print) || exit 1`,
+    `roots=$(${roots}) || { echo 'unexpected action search output' >&2; exit 3; }`,
+    `printf '%s\\n' "$roots" | while IFS= read -r root; do`,
+    `  [ -n "$root" ] || continue`,
+    `  if [ -n "$(find "$root" -name '*${NEWLINE}*' | head -n 1)" ]; then echo 'file name contains a newline' >&2; exit 3; fi`,
+    `  if [ "$root" = . ]; then find . ! -path . ${STAT_FORMAT} || exit 1; else find "$root" ${STAT_FORMAT} || exit 1; fi`,
+    'done || exit $?',
+    `echo '${END_OF_LISTING}'`
+  ].join(NEWLINE)
 }
 
 export function parseManifest(output: string): WorkspaceManifest {
@@ -258,20 +242,13 @@ export async function syncWorkspace(
   if (mode !== 'full') {
     for (let attempt = 1; !next && attempt <= LISTING_ATTEMPTS; attempt++) {
       try {
-        const roots = actionsOnly
-          ? parseActionSearch(
-              await execPodOutput(podName, JOB_CONTAINER_NAME, [
-                'sh',
-                '-c',
-                actionSearchCommand(`/__w/${name}`)
-              ])
-            )
-          : undefined
         next = parseManifest(
           await execPodOutput(podName, JOB_CONTAINER_NAME, [
             'sh',
             '-c',
-            manifestCommand(`/__w/${name}`, roots)
+            actionsOnly
+              ? actionsManifestCommand(`/__w/${name}`)
+              : manifestCommand(`/__w/${name}`)
           ])
         )
       } catch (error) {

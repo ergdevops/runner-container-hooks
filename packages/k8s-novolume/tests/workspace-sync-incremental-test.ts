@@ -2,14 +2,13 @@ import * as fs from 'fs'
 import * as os from 'os'
 import * as path from 'path'
 import { RunScriptStepArgs } from 'hooklib'
-import * as shlex from 'shlex'
 import { runScriptStep } from '../src/hooks/run-script-step'
+import { spawnSync } from 'child_process'
 import {
-  actionSearchCommand,
+  actionsManifestCommand,
   copyActionsToPod,
   diffManifests,
   manifestCommand,
-  parseActionSearch,
   parseManifest
 } from '../src/hooks/workspace-sync'
 import {
@@ -60,23 +59,30 @@ function listPodWorkspace(workspace: string): string {
   return `${lines.join('\n')}\nend of workspace listing\n`
 }
 
-// Answers the action search and a listing limited to the action directories,
-// as the pod would in actions mode.
+// Answers actionsManifestCommand as the pod would: a listing limited to the
+// directories that hold an action manifest, outside node_modules and .git.
 function answerActionsMode(workspace: string, command: string): string {
   const full = listPodWorkspace(workspace).trimEnd().split('\n')
-  const entries = full
-    .slice(1, -1)
-    .map(line => line.split(' ').slice(5).join(' '))
-  if (command.includes('end of action search')) {
-    const found = entries.filter(name => /\/action\.ya?ml$/.test(name))
-    return `${found.join('\n')}\nend of action search\n`
+  const lines = full.slice(1, -1)
+  const nameOf = (line: string): string => line.split(' ').slice(5).join(' ')
+  if (!command.includes('found=$(find')) {
+    throw new Error(`unexpected command: ${command}`)
   }
-  const findLine = /^find (.+?)(?: ! -path \.)? -exec stat/m.exec(command)
-  const roots = findLine ? shlex.split(findLine[1]) : []
-  const kept = full.slice(1, -1).filter(line =>
+  const roots: string[] = []
+  const found = lines
+    .map(nameOf)
+    .filter(name => /\/action\.ya?ml$/.test(name))
+    .filter(name => !/(^|\/)(node_modules|\.git)\//.test(name))
+    .map(name => path.posix.dirname(name))
+  for (const dir of [...new Set(found)].sort()) {
+    if (!roots.some(root => dir === root || dir.startsWith(`${root}/`))) {
+      roots.push(dir)
+    }
+  }
+  const kept = lines.filter(line =>
     roots.some(root => {
-      const name = line.split(' ').slice(5).join(' ')
-      return name === root || name.startsWith(`${root}/`)
+      const name = nameOf(line)
+      return root === '.' || name === root || name.startsWith(`${root}/`)
     })
   )
   return `${[full[0], ...kept].join('\n')}\nend of workspace listing\n`
@@ -656,6 +662,15 @@ describe('actions-only workspace synchronization', () => {
     expect(fs.existsSync(runnerAction())).toBe(false)
   })
 
+  it('lists the pod workspace with one exec per step', async () => {
+    await runScriptStep(args, state)
+    jest.mocked(execPodOutput).mockClear()
+
+    await runScriptStep(args, state)
+
+    expect(execPodOutput).toHaveBeenCalledTimes(1)
+  })
+
   it('copies nothing back when the workspace has no action', async () => {
     fs.rmSync(path.join(podWorkspace, 'repo', '.github'), { recursive: true })
 
@@ -669,40 +684,95 @@ describe('actions-only workspace synchronization', () => {
   })
 })
 
-describe('action search', () => {
-  it('returns each action directory once, without nested ones', () => {
-    expect(
-      parseActionSearch(
-        [
+// The listing needs GNU or BusyBox stat -c, which macOS stat lacks.
+const hasStatC = spawnSync('stat', ['-c', '%s', '.']).status === 0
+
+describe('action directory listing', () => {
+  let workspace: string
+
+  const list = (): { status: number | null; names: string[] } => {
+    const result = spawnSync('sh', ['-c', actionsManifestCommand(workspace)], {
+      encoding: 'utf8'
+    })
+    const lines = result.stdout.split('\n').filter(Boolean)
+    if (result.status === 0) {
+      expect(lines.pop()).toBe('end of workspace listing')
+      lines.shift()
+    }
+    return {
+      status: result.status,
+      names: lines.map(line => line.split(' ').slice(5).join(' ')).sort()
+    }
+  }
+  const write = (relative: string): void => {
+    fs.mkdirSync(path.dirname(path.join(workspace, relative)), {
+      recursive: true
+    })
+    fs.writeFileSync(path.join(workspace, relative), 'x')
+  }
+
+  beforeEach(() => {
+    workspace = fs.mkdtempSync(path.join(os.tmpdir(), 'novolume-actions-list-'))
+  })
+
+  afterEach(() => {
+    fs.rmSync(workspace, { recursive: true, force: true })
+  })
+
+  const shellIt = hasStatC ? it : it.skip
+
+  shellIt(
+    'lists each action directory once, outside node_modules and .git',
+    () => {
+      write('a/action.yml')
+      write('a/run.sh')
+      write('a/inner/action.yaml')
+      write('b c/action.yml')
+      write('node_modules/x/action.yml')
+      write('.git/action.yml')
+      write('src/file')
+      fs.mkdirSync(path.join(workspace, 'd'))
+      fs.symlinkSync('../a/action.yml', path.join(workspace, 'd', 'action.yml'))
+
+      expect(list()).toEqual({
+        status: 0,
+        names: [
+          './a',
           './a/action.yml',
+          './a/inner',
           './a/inner/action.yaml',
+          './a/run.sh',
+          './b c',
           './b c/action.yml',
-          './b c/action.yaml',
-          'end of action search',
-          ''
-        ].join('\n')
-      )
-    ).toEqual(['./a', './b c'])
+          './d',
+          './d/action.yml'
+        ]
+      })
+    }
+  )
+
+  shellIt('lists nothing when the workspace has no action', () => {
+    write('src/file')
+    expect(list()).toEqual({ status: 0, names: [] })
   })
 
-  it('lists the whole workspace for an action at its root', () => {
-    expect(
-      parseActionSearch('./action.yml\n./x/action.yml\nend of action search\n')
-    ).toEqual(['.'])
+  shellIt('lists the whole workspace for an action at its root', () => {
+    write('action.yml')
+    write('x/file')
+    expect(list().names).toEqual(['./action.yml', './x', './x/file'])
   })
 
-  it('rejects a search without its end line', () => {
-    expect(() => parseActionSearch('./a/action.yml\n')).toThrow('incomplete')
+  shellIt('refuses a file name with a newline', () => {
+    write('a/action.yml')
+    write('a/bad\nname')
+    expect(list().status).toBe(3)
   })
 
-  it('skips node_modules and .git and lists only the given roots', () => {
-    expect(actionSearchCommand('/__w/repo')).toContain(
-      '-name node_modules -o -name .git'
-    )
-    expect(actionSearchCommand('/__w/repo')).toContain('-type f -o -type l')
-    const command = manifestCommand('/__w/repo', ['./a', './b c'])
-    expect(command).toContain("find ./a './b c' -exec stat")
-    expect(manifestCommand('/__w/repo', [])).not.toContain('find')
+  it('runs the search and the listing in one command', () => {
+    const command = actionsManifestCommand('/__w/repo')
+    expect(command).toContain('-name node_modules -o -name .git')
+    expect(command).toContain('-type f -o -type l')
+    expect(command).toContain('end of workspace listing')
   })
 })
 
