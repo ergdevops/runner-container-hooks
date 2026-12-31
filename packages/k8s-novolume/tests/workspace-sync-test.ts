@@ -13,7 +13,8 @@ jest.mock('../src/k8s', () => ({
 }))
 
 jest.mock('@actions/core', () => ({
-  debug: jest.fn()
+  debug: jest.fn(),
+  info: jest.fn()
 }))
 
 jest.mock('../src/k8s/utils', () => ({

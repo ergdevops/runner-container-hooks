@@ -4,7 +4,8 @@ import { RunScriptStepArgs } from 'hooklib'
 import { execCpFromPod, execCpToPod, execPodStep } from '../k8s'
 import { formatError, writeRunScript } from '../k8s/utils'
 import { JOB_CONTAINER_NAME } from './constants'
-import { basename, dirname, isAbsolute, join, resolve } from 'path'
+import { syncWorkspace } from './workspace-sync'
+import { dirname, isAbsolute, join, resolve } from 'path'
 
 export async function runScriptStep(
   args: RunScriptStepArgs,
@@ -121,28 +122,5 @@ export async function runScriptStep(
   }
   if (stepError) {
     throw stepError
-  }
-}
-
-async function syncWorkspace(
-  podName: string,
-  workspace: string,
-  workdir: string
-): Promise<void> {
-  const staging = await fs.promises.mkdtemp(join(workdir, '.workspace-'))
-  try {
-    const name = basename(workspace)
-    await execCpFromPod(podName, `/__w/${name}`, staging, name)
-    const stagedWorkspace = join(staging, name)
-    if (!(await fs.promises.lstat(stagedWorkspace)).isDirectory()) {
-      throw new Error(
-        'Copied workspace must be a directory, not a symlink or file'
-      )
-    }
-    // Replace instead of merging to propagate deletions and avoid old symlinks.
-    await fs.promises.rm(workspace, { recursive: true, force: true })
-    await fs.promises.rename(stagedWorkspace, workspace)
-  } finally {
-    await fs.promises.rm(staging, { recursive: true, force: true })
   }
 }

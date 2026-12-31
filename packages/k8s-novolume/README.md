@@ -5,13 +5,15 @@ This implementation provides a way to dynamically spin up pods to run container 
 
 Unlike the [k8s hooks](../k8s/README.md), the job pods do not mount the runner's workspace volume. During job preparation, the workspace is copied into the job pod using the Kubernetes `exec` API. Script and JavaScript action steps reuse that pod, so workspace changes persist there between steps. Each step copies runner temporary files and downloaded actions into the pod, then copies the repository workspace and `_runner_file_commands` back to the runner, even when the step fails. This lets the runner discover local actions such as `uses: ./composite` after checkout, and makes actions downloaded for nested composite steps available in the job pod. Workspace copies replace the previous snapshot, including deletions, without replacing runner control directories such as `_actions` and `_temp`. A failed copy fails the step rather than silently leaving the runner with stale files.
 
+After the first step, the hooks list the job pod's workspace with `find` and `stat -c` and copy back only files and symlinks whose type, size, inode or timestamps changed since the previous step, and remove deleted paths. Any file changed within the same second as the previous listing is copied again. If the listing or the partial copy fails, or the job pod's `find`, `stat` or `tar` cannot do this, the whole workspace is copied as before. Copying only changed files needs the `v5.channel.k8s.io` exec protocol (Kubernetes 1.30 or later) to close stdin; with older API servers the hooks always copy the whole workspace. Set `ACTIONS_RUNNER_HOOK_WORKSPACE_SYNC=full` to always copy the whole workspace.
+
 Workspace transfers use the same WebSocket heartbeat as job steps. Configure it with `ACTIONS_RUNNER_HEARTBEAT_PERIOD_MS` and `ACTIONS_RUNNER_HEARTBEAT_DEADLINE_MS`; timed-out transfers are retried.
 
 When copying workspace files from a job pod, the hooks omit absolute symlinks and relative symlinks that point outside the workspace (such as a virtualenv's link to a system interpreter). The job pod's workspace is unchanged. Copies of runner file commands still use the default symlink validation.
 
 Container actions run in separate pods initialized with a snapshot of the job pod's workspace. Their workspace changes are not copied back to the job pod or runner and are discarded when the action pod is deleted. This implementation avoids shared storage and same-node placement requirements, at the cost of copying files between pods and the runner.
 
-Use these hooks when shared storage is not available in your cluster. Otherwise, prefer the [k8s hooks](../k8s/README.md), which are significantly faster. Copying downloaded actions and the repository workspace for every script or JavaScript action step can be expensive for large checkouts.
+Use these hooks when shared storage is not available in your cluster. Otherwise, prefer the [k8s hooks](../k8s/README.md), which are significantly faster. Copying downloaded actions for every script or JavaScript action step, and the whole repository workspace for the first one, can be expensive for large checkouts.
 
 ## Pre-requisites 
 Some things are expected to be set when using these hooks
