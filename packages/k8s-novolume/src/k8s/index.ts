@@ -419,8 +419,10 @@ export function hashSortedOutput(output: string): string {
   return createHash('sha256').update(sortedOutput).digest('hex')
 }
 
-// Printed by the copy command before its own listing of the target.
+// The copy command prints its own listing of the target between these lines.
+// The closing line appears only when the listing succeeded.
 const COPY_LISTING_MARKER = 'end of copy, listing follows'
+const COPY_LISTING_END = 'end of copy listing'
 
 export async function execCalculateOutputHashSorted(
   podName: string,
@@ -554,7 +556,7 @@ export async function execCpToPod(
           `tar xf - --no-same-owner -C ${target} 2>/dev/null; ` +
           `find ${target} -type f -exec chmod u+rw {} + 2>/dev/null; ` +
           `find ${target} -type d -exec chmod u+rwx {} + 2>/dev/null; ` +
-          `echo '${COPY_LISTING_MARKER}'; (${listDirAllCommand(containerPath)}) 2>/dev/null`
+          `echo '${COPY_LISTING_MARKER}'; (${listDirAllCommand(containerPath)}) 2>/dev/null && echo '${COPY_LISTING_END}'`
       ]
       const readStream = tar.pack(runnerPath)
       const errStream = new WritableStreamBuffer()
@@ -623,13 +625,14 @@ export async function execCpToPod(
     }
   }
 
-  const marker = copyOutput.indexOf(`${COPY_LISTING_MARKER}\n`)
-  if (marker !== -1) {
-    const want = await localListing
-    const got = hashSortedOutput(
-      copyOutput.slice(marker + COPY_LISTING_MARKER.length + 1)
+  const start = copyOutput.indexOf(`${COPY_LISTING_MARKER}\n`)
+  if (start !== -1 && copyOutput.endsWith(`\n${COPY_LISTING_END}\n`)) {
+    const listing = copyOutput.slice(
+      start + COPY_LISTING_MARKER.length + 1,
+      copyOutput.length - COPY_LISTING_END.length - 1
     )
-    if (want !== undefined && got === want) {
+    const want = await localListing
+    if (want !== undefined && hashSortedOutput(listing) === want) {
       return true
     }
   }
